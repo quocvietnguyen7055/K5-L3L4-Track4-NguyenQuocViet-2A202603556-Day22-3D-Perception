@@ -24,8 +24,32 @@ def depth_metrics(pred, gt, median_scaling=True, min_depth=MIN_DEPTH, max_depth=
     scale (1.0 when median_scaling is False) and pixels (number of valid pixels).
     Raises ValueError for shape mismatch, no valid pixel, or non-finite pred on a valid pixel.
     """
-    # TODO 3: write your code here (see README).
-    raise NotImplementedError("TODO 3")
+    pred = np.asarray(pred, float)
+    gt = np.asarray(gt, float)
+    if pred.shape != gt.shape:
+        raise ValueError(f"pred {pred.shape} và gt {gt.shape} khác kích thước")
+    mask = valid_mask(gt, min_depth, max_depth)
+    if not mask.any():
+        raise ValueError("không có pixel GT hợp lệ")
+    p, g = pred[mask], gt[mask]
+    if not np.isfinite(p).all():
+        raise ValueError("pred không hữu hạn tại pixel GT hợp lệ")
+    p = np.maximum(p, min_depth)
+    scale = 1.0
+    if median_scaling:
+        scale = float(np.median(g) / np.median(p))
+        p = p * scale
+    p = np.clip(p, min_depth, max_depth)      # kẹp SAU khi nhân scale
+    ratio = np.maximum(p / g, g / p)
+    diff = p - g
+    return {"abs_rel": float(np.mean(np.abs(diff) / g)),
+            "sq_rel": float(np.mean(diff ** 2 / g)),
+            "rmse": float(np.sqrt(np.mean(diff ** 2))),
+            "delta1": float(np.mean(ratio < 1.25)),
+            "delta2": float(np.mean(ratio < 1.25 ** 2)),
+            "delta3": float(np.mean(ratio < 1.25 ** 3)),
+            "scale": scale,
+            "pixels": int(mask.sum())}
 
 
 def fit_scale_shift(pred, gt, space="depth", min_depth=MIN_DEPTH, max_depth=MAX_DEPTH):
@@ -39,8 +63,29 @@ def fit_scale_shift(pred, gt, space="depth", min_depth=MIN_DEPTH, max_depth=MAX_
     Returns (aligned, s, t). If pred is constant on valid pixels, s = 1 and t = mean(target - pred).
     Raises ValueError for an unknown space or no valid pixel.
     """
-    # TODO 4: write your code here (see README).
-    raise NotImplementedError("TODO 4")
+    if space not in ("depth", "disparity"):
+        raise ValueError("space phải là 'depth' hoặc 'disparity'")
+    pred = np.asarray(pred, float)
+    gt = np.asarray(gt, float)
+    if pred.shape != gt.shape:
+        raise ValueError(f"pred {pred.shape} và gt {gt.shape} khác kích thước")
+    mask = valid_mask(gt, min_depth, max_depth) & np.isfinite(pred)
+    if not mask.any():
+        raise ValueError("không có pixel GT hợp lệ để khớp")
+    x = pred[mask]
+    target = gt[mask] if space == "depth" else 1.0 / gt[mask]
+    if np.all(x == x[0]):                      # pred hằng: không ước được scale
+        s, t = 1.0, float(np.mean(target - x))
+    else:
+        A = np.stack([x, np.ones_like(x)], axis=1)
+        (s, t), *_ = np.linalg.lstsq(A, target, rcond=None)
+        s, t = float(s), float(t)
+    fitted = s * pred + t
+    if space == "depth":
+        aligned = np.clip(fitted, min_depth, max_depth)
+    else:
+        aligned = 1.0 / np.clip(fitted, 1.0 / max_depth, 1.0 / min_depth)
+    return aligned, s, t
 
 
 def evaluate_all(pred, gt, kind):
@@ -73,5 +118,17 @@ def xyz_error(pred, gt, K, min_depth=MIN_DEPTH, max_depth=MAX_DEPTH):
     finite. Returns {"xyz_median_m", "xyz_p95_m", "pixels"}; raises ValueError for a shape
     mismatch or when no pixel can be scored.
     """
-    # TODO 8: write your code here (see README).
-    raise NotImplementedError("TODO 8")
+    pred = np.asarray(pred, float)
+    gt = np.asarray(gt, float)
+    if pred.shape != gt.shape or gt.ndim != 2:
+        raise ValueError(f"pred {pred.shape} và gt {gt.shape} phải cùng kích thước 2D")
+    mask = valid_mask(gt, min_depth, max_depth) & np.isfinite(pred)
+    if not mask.any():
+        raise ValueError("không còn pixel nào để chấm sai số XYZ")
+    v, u = np.nonzero(mask)
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    ray = np.sqrt(((u - cx) / fx) ** 2 + ((v - cy) / fy) ** 2 + 1.0)   # độ dài tia khi z = 1
+    error = np.abs(pred[mask] - gt[mask]) * ray
+    return {"xyz_median_m": float(np.median(error)),
+            "xyz_p95_m": float(np.percentile(error, 95)),
+            "pixels": int(mask.sum())}

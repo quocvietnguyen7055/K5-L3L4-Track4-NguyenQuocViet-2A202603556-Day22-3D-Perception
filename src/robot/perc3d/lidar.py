@@ -23,8 +23,52 @@ def ground_plane(points, seed=0, threshold=0.15, iterations=100, max_tilt=0.35):
     Returns (plane [nx, ny, nz, d], ground_mask (N,) bool).
     Raises ValueError for < 3 finite points, bad settings, or when no valid plane was found.
     """
-    # TODO 5: write your code here (see README).
-    raise NotImplementedError("TODO 5")
+    points = np.asarray(points, float)
+    if points.ndim != 2 or points.shape[1] < 3:
+        raise ValueError("points phải có dạng (N, >=3)")
+    if not (threshold > 0 and iterations >= 1 and 0 < max_tilt <= np.pi / 2):
+        raise ValueError("threshold, iterations hoặc max_tilt không hợp lệ")
+    xyz = points[:, :3]
+    finite = np.isfinite(xyz).all(axis=1)
+    index = np.nonzero(finite)[0]
+    if len(index) < 3:
+        raise ValueError("cần ít nhất 3 điểm hữu hạn")
+    P = xyz[index]
+    min_nz = np.cos(max_tilt)
+    rng = np.random.default_rng(seed)          # tạo rng một lần, rút 3 điểm mỗi vòng
+    best_count, best = -1, None
+    for _ in range(int(iterations)):
+        a, b, c = P[rng.choice(len(P), 3, replace=False)]
+        normal = np.cross(b - a, c - a)
+        length = np.linalg.norm(normal)
+        if length < 1e-9:                      # bộ ba thẳng hàng hoặc trùng nhau
+            continue
+        normal = normal / length
+        if normal[2] < 0:
+            normal = -normal
+        if normal[2] < min_nz:                 # nghiêng quá max_tilt (ví dụ tường đứng)
+            continue
+        d = -normal @ a
+        count = int(np.count_nonzero(np.abs(P @ normal + d) <= threshold))
+        if count > best_count:                 # hoà thì giữ mặt phẳng tìm thấy trước
+            best_count, best = count, (normal, d)
+    if best is None:
+        raise ValueError("RANSAC không tìm được mặt phẳng hợp lệ")
+    normal, d = best
+    inliers = np.abs(P @ normal + d) <= threshold
+    if inliers.sum() >= 3:                     # fit lại bằng SVD trên inlier
+        Q = P[inliers]
+        centroid = Q.mean(axis=0)
+        _, _, vt = np.linalg.svd(Q - centroid, full_matrices=False)
+        refit = vt[-1] / np.linalg.norm(vt[-1])
+        if refit[2] < 0:
+            refit = -refit
+        if refit[2] >= min_nz:                 # chỉ nhận khi vẫn trong max_tilt
+            normal, d = refit, -refit @ centroid
+            inliers = np.abs(P @ normal + d) <= threshold
+    mask = np.zeros(len(points), dtype=bool)
+    mask[index[inliers]] = True
+    return np.array([normal[0], normal[1], normal[2], d], dtype=float), mask
 
 
 def dbscan(points, eps=0.6, min_points=5):
@@ -76,8 +120,20 @@ def cluster_boxes(points, labels):
     box = [centre_x, centre_y, centre_z, hi_x - lo_x, hi_y - lo_y, hi_z - lo_z, 0.0].
     Boxes are ordered by increasing label; returns a list of 7-float lists.
     """
-    # TODO 6: write your code here (see README).
-    raise NotImplementedError("TODO 6")
+    points = np.asarray(points, float)
+    labels = np.asarray(labels)
+    boxes = []
+    if points.size == 0:
+        return boxes
+    points = points.reshape(len(labels), -1)[:, :3]
+    for label in np.unique(labels):            # np.unique trả nhãn đã sắp tăng dần
+        if label == -1:                        # nhiễu DBSCAN
+            continue
+        cluster = points[labels == label]
+        lo, hi = cluster.min(axis=0), cluster.max(axis=0)
+        centre, size = (lo + hi) / 2, hi - lo
+        boxes.append([float(v) for v in (*centre, *size)] + [0.0])
+    return boxes
 
 
 def match(scores, threshold):
@@ -147,8 +203,18 @@ def evaluate_boxes(pred, truth, iou_threshold=0.3):
     precision = tp / n_pred (0.0 if no prediction), recall = tp / n_truth (0.0 if no truth).
     Returns dict tp, fp, fn, precision, recall, mean_iou (mean IoU of matched pairs, 0.0 if none).
     """
-    # TODO 7: write your code here (see README).
-    raise NotImplementedError("TODO 7")
+    pred, truth = list(pred), list(truth)
+    scores = np.zeros((len(truth), len(pred)))
+    for i, gt_box in enumerate(truth):
+        for j, pred_box in enumerate(pred):
+            scores[i, j] = bev_iou(gt_box, pred_box)
+    pairs = match(scores, iou_threshold)
+    tp = len(pairs)
+    fp, fn = len(pred) - tp, len(truth) - tp
+    return {"tp": tp, "fp": fp, "fn": fn,
+            "precision": tp / len(pred) if pred else 0.0,
+            "recall": tp / len(truth) if truth else 0.0,
+            "mean_iou": float(np.mean([scores[i, j] for i, j in pairs])) if pairs else 0.0}
 
 
 def detect(points, seed=0, threshold=0.15, eps=0.6, min_points=5, max_range=40.0, ground="ransac"):
